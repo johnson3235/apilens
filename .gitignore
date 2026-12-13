@@ -32,3 +32,6 @@ pnpm-debug.log*
 .idea/
 .DS_Store
 Thumbs.db
+
+# ApiLens Studio: the demo workspace (pnpm studio:demo)
+apilens-studio-demo/

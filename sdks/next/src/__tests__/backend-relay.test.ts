@@ -538,4 +538,21 @@ describe('relay behind a backend that drops the session header', () => {
     const rules = await (await control(sdk, 'rules')).json();
     expect(rules).toMatchObject({ testerActive: true, traces: [expect.objectContaining({ sessionId: 'qa-sara' })] });
   });
+
+  it('lets ApiLens Studio register a trace that did not pass through the app', async () => {
+    const { sdk } = await app();
+    const traceId = 'a1'.repeat(16);
+    const register = (body: unknown, auth = true) =>
+      sdk.handleControlRequest(new Request('http://app.test/api/__apilens/traces', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...(auth ? { authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify(body),
+      }));
+    expect((await register({ traces: [{ traceId, sessionId: 'qa-studio' }] }, false)).status).toBe(401);
+    const answer = await (await register({ traces: [{ traceId, sessionId: 'qa-studio' }, { traceId: 'nope', sessionId: 'x' }, { traceId: 'b2'.repeat(16), sessionId: 'bad id' }] })).json();
+    expect(answer.registered).toBe(1);
+    const found = await (await control(sdk, `attribution?trace=${traceId.slice(16)}`)).json();
+    expect(found.owner).toMatchObject({ traceId, sessionId: 'qa-studio' });
+    expect((await register({ traces: 'x' })).status).toBe(400);
+  });
 });

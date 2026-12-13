@@ -67,7 +67,16 @@ export interface ControlContext {
   traceOwner?: (traceId: string) => TraceOwner | null;
   /** Traces propagated recently, sent to relays with the rules. */
   recentTraces?: () => TraceOwner[];
+  /**
+   * Remembers whose trace a call is when the call did not go through this app
+   * (ApiLens Studio calling a JCS service directly), so a relay recognises the
+   * backend's TMF and OSB calls by trace.
+   */
+  registerTrace?: (traceId: string, sessionId: string, scenarioId: string | null) => void;
 }
+
+/** Most traces registered in one request. */
+export const MAX_TRACE_BATCH = 100;
 
 /** Most calls accepted in one relay request. */
 export const MAX_RELAY_BATCH = 50;
@@ -220,6 +229,25 @@ export function createControlHandler(context: ControlContext): (request: Request
         if (!traceKey(trace)) return reply(request, 400, { error: 'Expected trace=<16 or 32 hex>.' });
         const owner = context.traceOwner?.(trace) ?? null;
         return reply(request, 200, { processId: context.processId, owner });
+      }
+
+      if (operation === 'traces' && request.method === 'POST') {
+        const payload: unknown = await request.json().catch(() => null);
+        const traces = (payload as { traces?: unknown })?.traces;
+        if (!context.registerTrace || !Array.isArray(traces) || traces.length > MAX_TRACE_BATCH) {
+          return reply(request, 400, { error: `Expected a traces array of at most ${MAX_TRACE_BATCH}.` });
+        }
+        let registered = 0;
+        for (const entry of traces as Array<Record<string, unknown>>) {
+          const traceId = typeof entry?.traceId === 'string' ? entry.traceId.toLowerCase() : '';
+          const sessionId = typeof entry?.sessionId === 'string' ? entry.sessionId : '';
+          const scenarioId = typeof entry?.scenarioId === 'string' ? entry.scenarioId : null;
+          if (!/^[\da-f]{32}$/.test(traceId) || !traceKey(traceId) || !/^[\w.:-]{1,128}$/.test(sessionId)) continue;
+          if (scenarioId !== null && !/^[\w.:-]{1,128}$/.test(scenarioId)) continue;
+          context.registerTrace(traceId, sessionId, scenarioId);
+          registered += 1;
+        }
+        return reply(request, 200, { registered, processId: context.processId });
       }
 
       if (operation === 'consume' && request.method === 'POST') {
