@@ -13,6 +13,8 @@
     "clean": "turbo run clean",
     "verify": "turbo run typecheck test build",
     "agent": "pnpm --filter @apilens/agent start",
+    "studio": "pnpm --filter @apilens/studio start",
+    "studio:demo": "pnpm --filter @apilens/studio demo",
     "brave": "powershell -ExecutionPolicy Bypass -File scripts/launch-brave-extension.ps1"
   },
   "devDependencies": {

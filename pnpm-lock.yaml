@@ -137,6 +137,40 @@ importers:
         specifier: ^1.6.0
         version: 1.6.1(@types/node@20.19.43)(terser@5.49.1)
 
+  apps/studio:
+    dependencies:
+      '@apilens/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@apilens/studio-core':
+        specifier: workspace:*
+        version: link:../../packages/studio-core
+      react:
+        specifier: ^18.2.0
+        version: 18.3.1
+      react-dom:
+        specifier: ^18.2.0
+        version: 18.3.1(react@18.3.1)
+    devDependencies:
+      '@types/node':
+        specifier: ^20.12.7
+        version: 20.19.43
+      '@types/react':
+        specifier: ^18.2.64
+        version: 18.3.31
+      '@types/react-dom':
+        specifier: ^18.2.21
+        version: 18.3.7(@types/react@18.3.31)
+      esbuild:
+        specifier: ^0.21.5
+        version: 0.21.5
+      typescript:
+        specifier: ~5.5.0
+        version: 5.5.4
+      vitest:
+        specifier: ^1.6.0
+        version: 1.6.1(@types/node@20.19.43)(terser@5.49.1)
+
   examples/demo-api-server:
     dependencies:
       '@apilens/node-sdk':
@@ -371,6 +405,25 @@ importers:
 
   packages/shared-types:
     devDependencies:
+      typescript:
+        specifier: ~5.5.0
+        version: 5.5.4
+      vitest:
+        specifier: ^1.6.0
+        version: 1.6.1(@types/node@20.19.43)(terser@5.49.1)
+
+  packages/studio-core:
+    dependencies:
+      '@apilens/api-diff':
+        specifier: workspace:*
+        version: link:../api-diff
+      '@apilens/core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      '@types/node':
+        specifier: ^20.12.7
+        version: 20.19.43
       typescript:
         specifier: ~5.5.0
         version: 5.5.4

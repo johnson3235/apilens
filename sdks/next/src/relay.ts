@@ -485,6 +485,16 @@ export class ApiLensRelay {
       await this.serveMock(rule, req, res, pending);
       return;
     }
+    // Added latency on the real call ("make OSB 3 s slower"), before it is forwarded.
+    const delayMs = Math.max(0, Math.min(rule?.action.delayMs ?? 0, 120_000));
+    if (rule && delayMs > 0) {
+      const closed = new Promise<void>((resolve) => res.once('close', () => resolve()));
+      await Promise.race([new Promise((resolve) => setTimeout(resolve, delayMs)), closed]);
+      if (res.destroyed || res.writableEnded) {
+        this.abandoned(pending, rule.name);
+        return;
+      }
+    }
     this.forward(req, res, target, body, pending, rule);
   }
 

@@ -1,0 +1,33 @@
+{
+  "name": "@apilens/studio",
+  "version": "0.1.0",
+  "private": true,
+  "description": "ApiLens Studio: a free, local API client with built-in load testing and a JCS → TMF → OSB view of every call",
+  "type": "module",
+  "bin": {
+    "apilens-studio": "dist/cli.js"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "dev": "node scripts/build.mjs --watch",
+    "start": "node scripts/build.mjs && node dist/cli.js",
+    "demo": "node scripts/build.mjs && node dist/demo.js",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\""
+  },
+  "dependencies": {
+    "@apilens/core": "workspace:*",
+    "@apilens/studio-core": "workspace:*",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.12.7",
+    "@types/react": "^18.2.64",
+    "@types/react-dom": "^18.2.21",
+    "esbuild": "^0.21.5",
+    "typescript": "~5.5.0",
+    "vitest": "^1.6.0"
+  }
+}

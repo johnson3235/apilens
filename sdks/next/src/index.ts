@@ -442,6 +442,7 @@ export class ApiLensNextSDK {
           },
           traceOwner: (traceId) => this.traces.lookup(traceId),
           recentTraces: () => this.traces.recent(RECENT_TRACES_MS),
+          registerTrace: (traceId, sessionId, scenarioId) => this.traces.register(traceId, sessionId, scenarioId),
         })
       : null;
 

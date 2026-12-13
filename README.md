@@ -60,12 +60,28 @@ pnpm agent
 
 The agent binds to loopback and requires its generated token.
 
+## ApiLens Studio: an API client with load testing and the layers behind every call
+
+A free, local Postman-style client. Send a request, and see the JCS → TMF → OSB calls it caused, with
+their bodies. Load test any request or flow at any time, with thresholds, and per-layer timings.
+Assert on every layer (OSB called once, TMF got the right amount), break any TMF / OSB call for your
+QA session only, get a one-click resilience report, and compare builds with a baseline across layers.
+
+```powershell
+pnpm studio:demo    # a demo Payment JS backend with the real relay, and the Studio on http://127.0.0.1:7070
+pnpm studio         # your own workspace (./apilens-studio)
+```
+
+See [ApiLens Studio](docs/studio.md).
+
 ## Workspace
 
+- `apps/studio` — ApiLens Studio: local API client UI and server, load testing, `apilens-studio run` for CI.
 - `apps/browser-extension` — MV3 popup, DevTools, capture, browser mocking and the Server calls workspace.
 - `apps/agent` — localhost WebSocket/HTTP agent, replay, evidence and controlled proxy.
 - `sdks/next` — App Router and Edge-middleware capture, payload capture, server mocking and the in-app control plane.
 - `sdks/node` — Express middleware and outgoing Node HTTP tracing.
+- `packages/studio-core` — Studio requests, flows, checks, load engine, layer breakdown, Postman/cURL import.
 - `packages/*` — tracing, mocking, replay, security, evidence, insights, contracts and diff engines.
 - `examples/*` — local demonstration applications.
 
@@ -77,6 +93,7 @@ The agent binds to loopback and requires its generated token.
 - [Technical assessment](docs/technical-assessment.md)
 - [Architecture](docs/architecture.md)
 - [Extension](docs/extension.md)
+- [ApiLens Studio: API client, load testing, layers](docs/studio.md)
 - [Backend relay: JCS → TMF → OSB calls](docs/backend-relay.md)
 - [Local agent](docs/local-agent.md)
 - [Tracing](docs/tracing.md)
