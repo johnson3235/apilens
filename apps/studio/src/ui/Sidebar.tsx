@@ -8,6 +8,7 @@ export interface SidebarActions {
   openRequest: (collectionId: string, requestId: string) => void;
   runFlow: (collectionId: string, targetId: string | null) => void;
   loadTest: (collectionId: string, targetId: string | null) => void;
+  resilience: (collectionId: string, targetId: string | null) => void;
   addRequest: (collectionId: string, parentId: string | null) => void;
   addFolder: (collectionId: string, parentId: string | null) => void;
   rename: (collectionId: string, itemId: string | null, name: string) => void;
@@ -80,6 +81,9 @@ export function Sidebar(props: { collections: Collection[]; history: HistoryItem
               </button>
               <button className="icon" title="Load test this flow" onClick={() => actions.loadTest(collectionId, item.id)}>
                 ⚡
+              </button>
+              <button className="icon" title="Resilience report: break each TMF / OSB call of this flow in turn" onClick={() => actions.resilience(collectionId, item.id)}>
+                🛡
               </button>
               <button className="icon" title="Add request" onClick={() => actions.addRequest(collectionId, item.id)}>
                 +

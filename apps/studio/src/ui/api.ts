@@ -1,5 +1,11 @@
 import type {
+  Assertion,
+  BaselineComparison,
   Collection,
+  Fault,
+  LayerCheck,
+  ResilienceCell,
+  ResilienceReport,
   Environment,
   ExecutionResult,
   FlowRunResult,
@@ -76,6 +82,37 @@ export const api = {
   controlHealth: (environmentId: string) => call<{ health: unknown }>('POST', '/api/control/health', { environmentId }),
   importText: (kind: 'postman' | 'postman-environment' | 'curl', text: string) =>
     call<{ collection?: Collection; environment?: Environment; request?: StudioRequest }>('POST', '/api/import', { kind, text }),
+  suggest: (result: ExecutionResult) => call<{ assertions: Assertion[]; layerChecks: LayerCheck[] }>('POST', '/api/suggest', { result }),
+  faults: (environmentId: string) => call<{ faults: Fault[] }>('POST', '/api/faults', { environmentId }),
+  setFaults: (environmentId: string, faults: Fault[]) => call<{ faults: Fault[] }>('PUT', '/api/faults', { environmentId, faults }),
+  baseline: (collectionId: string, targetId: string | null, environmentId: string | null) =>
+    call<{ baseline: { name: string; createdAt: number; environment: string | null; steps: number; calls: number } | null }>('POST', '/api/baseline', { collectionId, targetId, environmentId, action: 'get' }),
+  saveBaseline: (collectionId: string, targetId: string | null, environmentId: string | null) =>
+    call<{ saved: boolean; passed: boolean; steps: number; calls: number; volatile: number }>('POST', '/api/baseline', { collectionId, targetId, environmentId, action: 'save' }),
+  compareBaseline: (collectionId: string, targetId: string | null, environmentId: string | null) =>
+    call<{ comparison: BaselineComparison; run: FlowRunResult }>('POST', '/api/baseline', { collectionId, targetId, environmentId, action: 'compare' }),
+  startResilience: (collectionId: string, targetId: string | null, environmentId: string | null, slowMs: number) =>
+    call<{ jobId: string }>('POST', '/api/resilience', { collectionId, targetId, environmentId, slowMs }),
+  stopJob: (jobId: string) => call('POST', `/api/jobs/${jobId}/stop`),
+  watchResilience(jobId: string, handlers: { status: (text: string) => void; cell: (cell: ResilienceCell, index: number, total: number) => void; report: (report: ResilienceReport) => void; failed: (error: string) => void }): () => void {
+    const source = new EventSource(`/api/jobs/${jobId}/events?token=${encodeURIComponent(token)}`);
+    const data = (event: Event) => JSON.parse((event as MessageEvent).data);
+    source.addEventListener('status', (event) => handlers.status(data(event).text));
+    source.addEventListener('cell', (event) => {
+      const value = data(event);
+      handlers.cell(value.cell, value.index, value.total);
+    });
+    source.addEventListener('report', (event) => {
+      handlers.report(data(event));
+      source.close();
+    });
+    source.addEventListener('failed', (event) => {
+      handlers.failed(data(event).error);
+      source.close();
+    });
+    source.onerror = () => source.close();
+    return () => source.close();
+  },
   curl: (request: StudioRequest, collectionId: string | null, environmentId: string | null) =>
     call<{ curl: string }>('POST', '/api/export/curl', { request, collectionId, environmentId }),
   /** Live progress of a load test; returns a function that stops listening. */

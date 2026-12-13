@@ -414,6 +414,9 @@ importers:
 
   packages/studio-core:
     dependencies:
+      '@apilens/api-diff':
+        specifier: workspace:*
+        version: link:../api-diff
       '@apilens/core':
         specifier: workspace:*
         version: link:../core

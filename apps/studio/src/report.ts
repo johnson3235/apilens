@@ -1,4 +1,4 @@
-import { stepPassed, type FlowRunResult, type LayerBreakdown, type LoadReport } from '@apilens/studio-core';
+import { stepPassed, type BaselineComparison, type FlowRunResult, type LayerBreakdown, type LoadReport, type ResilienceReport } from '@apilens/studio-core';
 
 const pad = (value: string | number, size: number) => String(value).padEnd(size);
 const padLeft = (value: string | number, size: number) => String(value).padStart(size);
@@ -11,6 +11,7 @@ export function formatFlowRun(run: FlowRunResult): string {
     lines.push(`  ✗ ${result.name}`);
     if (result.error) lines.push(`      ${result.error}`);
     for (const assertion of result.assertions.filter((item) => !item.passed)) lines.push(`      ${assertion.message}`);
+    for (const check of (result.layerChecks ?? []).filter((item) => !item.passed)) lines.push(`      layer: ${check.message}`);
   }
   return lines.join('\n');
 }
@@ -50,7 +51,7 @@ const xml = (value: string) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;'
 
 export function junitForFlow(suite: string, run: FlowRunResult): string {
   const cases = run.results.map((result) => {
-    const failures = [result.error, ...result.assertions.filter((item) => !item.passed).map((item) => item.message)].filter(Boolean) as string[];
+    const failures = [result.error, ...result.assertions.filter((item) => !item.passed).map((item) => item.message), ...(result.layerChecks ?? []).filter((item) => !item.passed).map((item) => `layer: ${item.message}`)].filter(Boolean) as string[];
     const body = failures.length ? `<failure message="${xml(failures[0]!)}">${xml(failures.join('\n'))}</failure>` : '';
     return `    <testcase classname="${xml(suite)}" name="${xml(result.name)}" time="${(result.timings.totalMs / 1000).toFixed(3)}">${body}</testcase>`;
   });
@@ -69,4 +70,40 @@ export function junitForLoad(suite: string, report: LoadReport): string {
   }
   const failed = cases.filter((item) => item.includes('<failure')).length;
   return `<?xml version="1.0" encoding="UTF-8"?>\n<testsuites>\n  <testsuite name="${xml(suite)} load test" tests="${cases.length}" failures="${failed}" time="${(report.durationMs / 1000).toFixed(3)}">\n${cases.join('\n')}\n  </testsuite>\n</testsuites>\n`;
+}
+
+const show = (value: unknown) => {
+  const text = value === undefined ? '—' : typeof value === 'string' ? value : JSON.stringify(value);
+  return text.length > 60 ? `${text.slice(0, 60)}…` : text;
+};
+
+export function formatComparison(comparison: BaselineComparison): string {
+  const lines = [`\nCompared with the baseline "${comparison.baseline.name}" of ${new Date(comparison.baseline.createdAt).toISOString().slice(0, 16)}:`];
+  if (comparison.identical) lines.push('  No changes in any response or layer call (generated ids and times ignored).');
+  for (const change of comparison.changes) {
+    const mark = change.severity === 'breaking' ? '✗' : change.severity === 'changed' ? '~' : '+';
+    lines.push(`  ${mark} ${change.where}${change.path ? ` ${change.path}` : ''}: ${change.kind} ${show(change.before)} → ${show(change.after)}`);
+  }
+  lines.push('', comparison.breaking ? `BREAKING (${comparison.breaking})` : comparison.identical ? 'SAME AS BASELINE' : `CHANGED (${comparison.changed})`);
+  return lines.join('\n');
+}
+
+export function formatResilience(report: ResilienceReport): string {
+  const counts = report.cells.reduce<Record<string, number>>((total, cell) => ({ ...total, [cell.outcome]: (total[cell.outcome] ?? 0) + 1 }), {});
+  return [
+    '',
+    `Resilience: ${report.cells.length} faults on ${report.targets.length} call(s) in ${(report.durationMs / 1000).toFixed(0)} s — score ${Math.round(report.score * 100)}%`,
+    `  ${Object.entries(counts).map(([outcome, count]) => `${outcome} ${count}`).join(' · ')}`,
+    report.cancelled ? 'CANCELLED' : '',
+  ].join('\n');
+}
+
+export function junitForResilience(suite: string, report: ResilienceReport): string {
+  const cases = report.cells.map((cell) => {
+    const bad = cell.outcome === 'poor' || cell.outcome === 'hang';
+    const body = bad ? `<failure message="${xml(cell.summary)}"/>` : cell.outcome === 'not-reached' ? '<skipped/>' : '';
+    return `    <testcase classname="${xml(suite)} resilience" name="${xml(cell.label)}" time="${(cell.totalMs / 1000).toFixed(3)}">${body}</testcase>`;
+  });
+  const failed = report.cells.filter((cell) => cell.outcome === 'poor' || cell.outcome === 'hang').length;
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<testsuites>\n  <testsuite name="${xml(suite)} resilience" tests="${cases.length}" failures="${failed}" time="${(report.durationMs / 1000).toFixed(3)}">\n${cases.join('\n')}\n  </testsuite>\n</testsuites>\n`;
 }

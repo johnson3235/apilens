@@ -3,20 +3,24 @@ import { writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
 import {
-  ControlPlaneClient,
+  compareWithBaseline,
+  createBaseline,
+  FaultController,
+  findItem,
   layerBreakdown,
   parseThreshold,
-  runFlow,
   runLoadTest,
   stepPassed,
   stepsFor,
   type Collection,
+  type FaultKind,
   type LoadReport,
   type FlowRunResult,
 } from '@apilens/studio-core';
 import { startStudio, STUDIO_VERSION } from './server';
 import { Workspace } from './workspace';
-import { formatLoadReport, formatFlowRun, junitForFlow, junitForLoad } from './report';
+import { formatLoadReport, formatFlowRun, junitForFlow, junitForLoad, formatComparison, formatResilience, junitForResilience } from './report';
+import { controlFor, runLayeredFlow, runResilienceReport } from './engine';
 
 const HELP = `ApiLens Studio ${STUDIO_VERSION}
 
@@ -32,6 +36,7 @@ const HELP = `ApiLens Studio ${STUDIO_VERSION}
       --env <name|id>        Environment
       --var key=value        Override a variable (repeatable), e.g. --var token=$TOKEN
       --bail                 Stop the flow at the first failure
+      --session <id>         QA session id sent to the backend (default ci-<time>)
 
     Load test (any of these turns it on):
       --vus <n>              Virtual users (default 10)
@@ -43,6 +48,14 @@ const HELP = `ApiLens Studio ${STUDIO_VERSION}
       --threshold <expr>     e.g. "p95<800" "errorRate<1%" "rps>=50" (repeatable)
       --trace-sample <0-1>   Share of iterations recorded by the relay (default 0.05)
       --layers               After the test, read the JCS → TMF → OSB breakdown
+
+    Across layers (needs the environment's control plane URL and token):
+      --baseline save        Run the flow twice and save it as the golden run, layer calls included
+      --baseline compare     Compare with the golden run; exit 1 on breaking changes
+      --resilience           Break each TMF / OSB call in turn (slow, 500, 503, timeout, drop)
+      --faults <kinds>       With --resilience: only these, e.g. status,network (latency,status,timeout,network)
+      --slow <ms>            With --resilience: the delay of the slow fault (default 3000)
+      --min-score <0-1>      With --resilience: fail below this share of graceful outcomes (default 1)
 
     Output:
       --report <file.json>   Full result as JSON
@@ -62,7 +75,7 @@ function parseArgs(argv: string[]) {
       continue;
     }
     const [name, inline] = arg.slice(2).split(/=(.*)/s, 2) as [string, string | undefined];
-    const boolean = ['bail', 'open', 'layers', 'help', 'version'].includes(name);
+    const boolean = ['bail', 'open', 'layers', 'help', 'version', 'resilience'].includes(name);
     const value = inline ?? (boolean ? 'true' : argv[++index] ?? '');
     flags.set(name, [...(flags.get(name) ?? []), value]);
   }
@@ -117,11 +130,63 @@ async function run(args: ReturnType<typeof parseArgs>): Promise<number> {
   if (steps.length === 0) throw new Error('Nothing to run in this selection.');
   const sessionId = args.one('session') ?? `ci-${Date.now().toString(36)}`;
 
-  const isLoad = ['vus', 'duration', 'iterations', 'threshold', 'ramp-up'].some((name) => args.has(name));
-  if (!isLoad) {
-    const result: FlowRunResult = await runFlow(steps, {
+  const control = controlFor(environment, scope);
+  const targetId = findTarget(collection, args.one('folder')) ?? null;
+
+  const baselineMode = args.one('baseline');
+  if (baselineMode) {
+    if (!['save', 'compare'].includes(baselineMode)) throw new Error('--baseline takes save or compare.');
+    const runOnce = () => runLayeredFlow(steps, { scope, sessionId, control, alwaysLayers: control !== null });
+    if (baselineMode === 'save') {
+      const first = await runOnce();
+      const second = await runOnce();
+      const name = (targetId ? findItem(collection.items, targetId)?.name : null) ?? collection.name;
+      const baseline = createBaseline({ collectionId: collection.id, targetId, name, environment: environment?.name ?? null }, first.results, second.results);
+      workspace.saveBaseline(baseline);
+      console.log(`Saved the baseline of ${name}: ${baseline.steps.length} step(s), ${baseline.steps.reduce((total, step) => total + step.calls.length, 0)} layer call(s).`);
+      return first.passed ? 0 : 1;
+    }
+    const baseline = workspace.baseline(collection.id, targetId);
+    if (!baseline) throw new Error('No baseline for this selection. Save one with --baseline save.');
+    const run = await runOnce();
+    const comparison = compareWithBaseline(baseline, run.results);
+    console.log(formatComparison(comparison));
+    const report = args.one('report');
+    if (report) writeFileSync(report, JSON.stringify(comparison, null, 2));
+    return comparison.breaking === 0 && run.passed ? 0 : 1;
+  }
+
+  if (args.has('resilience')) {
+    if (!control || !environment) throw new Error('--resilience needs an environment with the control plane URL and token.');
+    const faults = new FaultController(control, sessionId);
+    const controller = new AbortController();
+    process.once('SIGINT', () => controller.abort());
+    const report = await runResilienceReport({
+      steps,
       scope,
       sessionId,
+      control,
+      faults,
+      kinds: args.one('faults')?.split(',').map((kind) => kind.trim()).filter(Boolean) as FaultKind[] | undefined,
+      slowMs: args.one('slow') ? Number(args.one('slow')) : undefined,
+      signal: controller.signal,
+      onStatus: (text) => console.log(text),
+      onCell: (cell, index, total) => console.log(`  [${index + 1}/${total}] ${cell.label.padEnd(36)} ${cell.outcome.toUpperCase().padEnd(11)} ${cell.summary}`),
+    });
+    console.log(formatResilience(report));
+    const file = args.one('report');
+    if (file) writeFileSync(file, JSON.stringify(report, null, 2));
+    const junit = args.one('junit');
+    if (junit) writeFileSync(junit, junitForResilience(collection.name, report));
+    return report.score >= Number(args.one('min-score') ?? 1) ? 0 : 1;
+  }
+
+  const isLoad = ['vus', 'duration', 'iterations', 'threshold', 'ramp-up'].some((name) => args.has(name));
+  if (!isLoad) {
+    const result: FlowRunResult = await runLayeredFlow(steps, {
+      scope,
+      sessionId,
+      control,
       bail: args.has('bail'),
       onStep: (step) => console.log(`${stepPassed(step) ? '✓' : '✗'} ${step.request.method} ${step.name}  ${step.response?.status ?? step.error}  ${Math.round(step.timings.totalMs)} ms`),
     });
@@ -160,12 +225,10 @@ async function run(args: ReturnType<typeof parseArgs>): Promise<number> {
   });
   if (process.stdout.isTTY) process.stdout.write('\n');
   let breakdown = null;
-  if (args.has('layers') && environment?.controlUrl) {
-    const token = scope[environment.controlTokenVariable || 'apilensControlToken'];
-    if (token) {
-      const client = new ControlPlaneClient({ url: environment.controlUrl, token });
-      await client.poll(10);
-      breakdown = layerBreakdown(client.callsForTraces(report.sampledTraces.map((item) => item.traceId)), report.sampledTraces);
+  if (args.has('layers') && control) {
+    if (control) {
+      await control.poll(10);
+      breakdown = layerBreakdown(control.callsForTraces(report.sampledTraces.map((item) => item.traceId)), report.sampledTraces);
     }
   }
   console.log(formatLoadReport(report, breakdown));

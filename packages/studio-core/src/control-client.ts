@@ -1,4 +1,5 @@
 import type { LayerCall } from './layers';
+import { faultToRule, FAULT_RULE_PREFIX, type Fault, type MockRule } from './faults';
 
 export interface ControlClientOptions {
   /** e.g. `https://clear-dev.example.com/api/__apilens` */
@@ -90,6 +91,18 @@ export class ControlPlaneClient {
     return added;
   }
 
+  async getRules(): Promise<MockRule[]> {
+    const response = await this.request('rules');
+    if (!response.ok) throw new Error(`Reading mock rules failed: HTTP ${response.status}.`);
+    return ((await response.json()) as { rules?: MockRule[] }).rules ?? [];
+  }
+
+  async putRules(rules: MockRule[]): Promise<void> {
+    const response = await this.request('rules', { method: 'PUT', body: JSON.stringify({ rules }) });
+    if (response.status === 403) throw new Error('This app does not allow server mocks (allowMockControl is off), so faults cannot be injected.');
+    if (!response.ok) throw new Error(`Saving mock rules failed: HTTP ${response.status}.`);
+  }
+
   callsForTraces(traceIds: string[]): LayerCall[] {
     const keys = new Set(traceIds.map((id) => id.toLowerCase().slice(-16)));
     return [...this.calls.values()].filter((call) => keys.has(call.traceId.toLowerCase().slice(-16)));
@@ -97,5 +110,40 @@ export class ControlPlaneClient {
 
   allCalls(): LayerCall[] {
     return [...this.calls.values()];
+  }
+}
+
+/**
+ * Keeps this Studio session's faults in the app's mock rules, next to the
+ * rules other testers made, which it never touches.
+ */
+export class FaultController {
+  private readonly prefix: string;
+
+  constructor(
+    private readonly control: ControlPlaneClient,
+    private readonly sessionId: string,
+    /** How long relays take to pick up new rules (they poll every 2 s). */
+    private readonly armMs = 2_500,
+  ) {
+    this.prefix = `${FAULT_RULE_PREFIX}${sessionId.replace(/[^\w.-]/g, '').slice(0, 40)}-`;
+  }
+
+  /** Replaces this session's faults with `faults`, then waits for relays to see them. */
+  async apply(faults: Fault[], wait = true): Promise<void> {
+    const others = (await this.control.getRules()).filter((rule) => !rule.id.startsWith(FAULT_RULE_PREFIX) || !rule.id.startsWith(this.prefix));
+    const ours = faults
+      .filter((fault) => fault.enabled !== false)
+      .map((fault) => {
+        const rule = faultToRule(fault, this.sessionId);
+        return { ...rule, id: `${this.prefix}${fault.id}`.slice(0, 128) };
+      });
+    if (others.length + ours.length > 100) throw new Error('The app holds at most 100 mock rules; remove some first.');
+    await this.control.putRules([...others, ...ours]);
+    if (wait && this.armMs > 0) await new Promise((resolve) => setTimeout(resolve, this.armMs));
+  }
+
+  async clear(wait = false): Promise<void> {
+    await this.apply([], wait);
   }
 }

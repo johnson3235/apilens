@@ -13,6 +13,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@apilens/api-diff": "workspace:*",
     "@apilens/core": "workspace:*"
   },
   "devDependencies": {

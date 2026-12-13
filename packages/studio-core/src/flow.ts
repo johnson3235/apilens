@@ -53,6 +53,11 @@ export interface FlowRunOptions extends Omit<ExecuteOptions, 'scope' | 'inherite
   /** Stop at the first failed request or assertion (default: carry on). */
   bail?: boolean;
   onStep?: (result: ExecutionResult, index: number) => void;
+  /**
+   * Runs after each request, before the next one starts: reads the request's
+   * layer calls and evaluates its layer checks (set by the Studio server).
+   */
+  afterStep?: (result: ExecutionResult, step: FlowStep, scope: VariableScope) => Promise<void>;
 }
 
 export interface FlowRunResult {
@@ -64,7 +69,7 @@ export interface FlowRunResult {
 }
 
 export function stepPassed(result: ExecutionResult): boolean {
-  return result.error === null && result.assertions.every((assertion) => assertion.passed);
+  return result.error === null && result.assertions.every((assertion) => assertion.passed) && (result.layerChecks ?? []).every((check) => check.passed);
 }
 
 /** Runs steps in order. Values a step extracts are visible to the steps after it. */
@@ -76,6 +81,7 @@ export async function runFlow(steps: FlowStep[], options: FlowRunOptions = {}): 
     if (options.signal?.aborted) break;
     const result = await executeRequest(step.request, { ...options, scope, inheritedAuth: step.inheritedAuth });
     Object.assign(scope, result.extracted);
+    if (options.afterStep) await options.afterStep(result, step, scope);
     results.push(result);
     options.onStep?.(result, index);
     if (options.bail && !stepPassed(result)) break;

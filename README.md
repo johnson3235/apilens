@@ -64,6 +64,8 @@ The agent binds to loopback and requires its generated token.
 
 A free, local Postman-style client. Send a request, and see the JCS → TMF → OSB calls it caused, with
 their bodies. Load test any request or flow at any time, with thresholds, and per-layer timings.
+Assert on every layer (OSB called once, TMF got the right amount), break any TMF / OSB call for your
+QA session only, get a one-click resilience report, and compare builds with a baseline across layers.
 
 ```powershell
 pnpm studio:demo    # a demo Payment JS backend with the real relay, and the Studio on http://127.0.0.1:7070

@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import type { Collection, Environment, ExecutionResult, KeyValue, VariableScope } from '@apilens/studio-core';
+import type { Baseline, Collection, Environment, ExecutionResult, KeyValue, VariableScope } from '@apilens/studio-core';
 import { scopeFrom } from '@apilens/studio-core';
 
 export interface HistoryEntry {
@@ -25,6 +25,7 @@ const HISTORY_LIMIT = 200;
  *
  *   collections/<id>.json    requests, folders (flows), assertions
  *   environments/<id>.json   variables and the app's control plane URL
+ *   baselines/<collection>--<target>.json   golden runs, layer calls included
  *   .local/                  never committed: secrets and history
  *     secrets.json           { "<environmentId>": [{ key, value }] } overriding environment values
  *     history.json
@@ -34,7 +35,7 @@ export class Workspace {
 
   constructor(root: string) {
     this.root = resolve(root);
-    for (const dir of ['collections', 'environments', '.local']) mkdirSync(join(this.root, dir), { recursive: true });
+    for (const dir of ['collections', 'environments', 'baselines', '.local']) mkdirSync(join(this.root, dir), { recursive: true });
     const ignore = join(this.root, '.gitignore');
     if (!existsSync(ignore)) writeFileSync(ignore, '# Secrets and history stay on this machine.\n.local/\n');
   }
@@ -101,6 +102,27 @@ export class Workspace {
 
   deleteEnvironment(id: string): void {
     rmSync(this.file('environments', id), { force: true });
+  }
+
+  private baselineFile(collectionId: string, targetId: string | null): string {
+    const target = targetId ?? 'all';
+    if (!SAFE_ID.test(collectionId) || !SAFE_ID.test(target)) throw new Error('Invalid id.');
+    return join(this.root, 'baselines', `${collectionId}--${target}.json`);
+  }
+
+  baseline(collectionId: string, targetId: string | null): Baseline | null {
+    const path = this.baselineFile(collectionId, targetId);
+    if (!existsSync(path)) return null;
+    try {
+      return JSON.parse(readFileSync(path, 'utf8')) as Baseline;
+    } catch {
+      return null;
+    }
+  }
+
+  saveBaseline(baseline: Baseline): void {
+    mkdirSync(join(this.root, 'baselines'), { recursive: true });
+    this.write(this.baselineFile(baseline.collectionId, baseline.targetId), baseline);
   }
 
   private localFile(name: string): string {

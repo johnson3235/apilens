@@ -61,6 +61,30 @@ export interface Extraction {
   path?: string;
 }
 
+/**
+ * A check on the calls the backend made for a request (JCS → TMF → OSB), as
+ * the ApiLens relay recorded them. `layer` is the label shown in the layers
+ * view (`OSB`, `TMF676`, `BFF`…), or `*` for every layer.
+ */
+export interface LayerCheck {
+  layer: string;
+  /** Only calls whose path contains this text. */
+  endpoint?: string;
+  property: 'called' | 'notCalled' | 'count' | 'status' | 'duration' | 'requestJson' | 'responseJson' | 'noErrors';
+  /** JSON path into the call's request or response body. */
+  path?: string;
+  operator?: AssertionOperator;
+  expected?: string;
+  enabled?: boolean;
+}
+
+export interface LayerCheckResult {
+  check: LayerCheck;
+  passed: boolean;
+  actual: string;
+  message: string;
+}
+
 export interface StudioRequest {
   kind: 'request';
   id: string;
@@ -73,6 +97,8 @@ export interface StudioRequest {
   auth?: RequestAuth;
   assertions?: Assertion[];
   extract?: Extraction[];
+  /** Checks on the TMF / OSB calls behind this request. */
+  layerChecks?: LayerCheck[];
   description?: string;
   /** Milliseconds; defaults to the workspace setting. */
   timeoutMs?: number;
@@ -162,4 +188,8 @@ export interface ExecutionResult {
   assertions: AssertionResult[];
   extracted: VariableScope;
   trace: TraceContext;
+  /** Set once the layer calls were read (only when the request has layer checks or a run asked for layers). */
+  layerChecks?: LayerCheckResult[];
+  /** The backend calls of this request, flattened, when they were read. */
+  layers?: Array<{ label: string; depth: number; call: import('./layers').LayerCall }>;
 }

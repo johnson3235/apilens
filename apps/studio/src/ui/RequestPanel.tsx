@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Assertion, BodyMode, CapturedBody, ExecutionResult, Extraction, HttpMethod, RequestAuth, StudioRequest } from '@apilens/studio-core';
+import type { Assertion, BodyMode, CapturedBody, ExecutionResult, Extraction, HttpMethod, LayerCall, LayerCheck, RequestAuth, StudioRequest } from '@apilens/studio-core';
 import { api, type LayerRow } from './api';
 import { BodyView, bytes, Count, HeadersTable, KeyValueEditor, ms, statusClass, Tabs } from './components';
 
@@ -10,7 +10,7 @@ function bodyText(body: CapturedBody | null | undefined): string | null {
 
 const METHODS: HttpMethod[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
 
-type EditorTab = 'params' | 'headers' | 'body' | 'auth' | 'tests' | 'extract';
+type EditorTab = 'params' | 'headers' | 'body' | 'auth' | 'tests' | 'layerChecks' | 'extract';
 type ResponseTab = 'body' | 'headers' | 'tests' | 'layers' | 'request';
 
 /** Splits `?a=1&b=2` off the URL into query rows, so pasting a full URL just works. */
@@ -33,6 +33,8 @@ export function RequestPanel(props: {
   environmentId: string | null;
   onLoadTest: () => void;
   onSent: () => void;
+  /** “Break this call” on a layer row. */
+  onBreak?: (label: string, call: LayerCall) => void;
 }) {
   const { request, onChange } = props;
   const [tab, setTab] = useState<EditorTab>('params');
@@ -43,6 +45,9 @@ export function RequestPanel(props: {
   const [layersAvailable, setLayersAvailable] = useState(false);
   const [record, setRecord] = useState(true);
   const [curl, setCurl] = useState<string | null>(null);
+  const [layerRows, setLayerRows] = useState<LayerRow[]>([]);
+  const [suggesting, setSuggesting] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const lastId = useRef(request.id);
 
   useEffect(() => {
@@ -51,8 +56,34 @@ export function RequestPanel(props: {
       setResult(null);
       setError(null);
       setCurl(null);
+      setLayerRows([]);
+      setNotice(null);
     }
   }, [request.id]);
+
+  /** Reads the response (and the layers behind it) and proposes checks that would catch a regression. */
+  const generateChecks = async () => {
+    if (!result) return;
+    setSuggesting(true);
+    setNotice(null);
+    try {
+      const layers = result.layers?.length ? result.layers : layerRows;
+      const answer = await api.suggest({ ...result, layers });
+      const assertionKey = (item: Assertion) => `${item.kind}|${item.target ?? ''}|${item.operator}`;
+      const layerKey = (item: LayerCheck) => `${item.layer}|${item.endpoint ?? ''}|${item.property}|${item.path ?? ''}`;
+      const haveA = new Set((request.assertions ?? []).map(assertionKey));
+      const haveL = new Set((request.layerChecks ?? []).map(layerKey));
+      const newA = answer.assertions.filter((item) => !haveA.has(assertionKey(item)));
+      const newL = answer.layerChecks.filter((item) => !haveL.has(layerKey(item)));
+      onChange({ ...request, assertions: [...(request.assertions ?? []), ...newA], layerChecks: [...(request.layerChecks ?? []), ...newL] });
+      setNotice(newA.length + newL.length ? `Added ${newA.length} response checks and ${newL.length} layer checks. Review them, then Save.` : 'Nothing new to add: your checks already cover this response.');
+      setTab(newL.length && !newA.length ? 'layerChecks' : 'tests');
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setSuggesting(false);
+    }
+  };
 
   const sendNow = useCallback(async () => {
     setSending(true);
@@ -85,7 +116,8 @@ export function RequestPanel(props: {
   }, [sendNow, props.onSave]);
 
   const bodyMode = request.body?.mode ?? 'none';
-  const failedChecks = result?.assertions.filter((item) => !item.passed).length ?? 0;
+  const allChecks = [...(result?.assertions ?? []), ...(result?.layerChecks ?? [])];
+  const failedChecks = allChecks.filter((item) => !item.passed).length;
 
   return (
     <div className="request-panel">
@@ -151,6 +183,7 @@ export function RequestPanel(props: {
           { id: 'body', label: <>Body {bodyMode !== 'none' && <span className="dot" />}</> },
           { id: 'auth', label: 'Auth' },
           { id: 'tests', label: <>Checks <Count n={request.assertions?.length ?? 0} /></> },
+          { id: 'layerChecks', label: <>Layer checks <Count n={request.layerChecks?.length ?? 0} /></> },
           { id: 'extract', label: <>Extract <Count n={request.extract?.length ?? 0} /></> },
         ]}
       />
@@ -160,6 +193,7 @@ export function RequestPanel(props: {
         {tab === 'body' && <BodyEditor request={request} onChange={onChange} />}
         {tab === 'auth' && <AuthEditor auth={request.auth ?? { type: 'inherit' }} onChange={(auth) => onChange({ ...request, auth })} />}
         {tab === 'tests' && <AssertionsEditor rows={request.assertions ?? []} onChange={(assertions) => onChange({ ...request, assertions })} />}
+        {tab === 'layerChecks' && <LayerChecksEditor rows={request.layerChecks ?? []} onChange={(layerChecks) => onChange({ ...request, layerChecks })} />}
         {tab === 'extract' && <ExtractEditor rows={request.extract ?? []} onChange={(extract) => onChange({ ...request, extract })} />}
       </div>
 
@@ -178,25 +212,29 @@ export function RequestPanel(props: {
               )}
               <span title={`Headers after ${ms(result.timings.ttfbMs)}`}>⏱ {ms(result.timings.totalMs)}</span>
               <span>{bytes(result.response?.sizeBytes)}</span>
-              {result.assertions.length > 0 && (
+              {allChecks.length > 0 && (
                 <span className={failedChecks ? 'status err' : 'status ok'}>
-                  {result.assertions.length - failedChecks}/{result.assertions.length} checks
+                  {allChecks.length - failedChecks}/{allChecks.length} checks
                 </span>
               )}
               {Object.keys(result.extracted).length > 0 && <span className="muted">set {Object.keys(result.extracted).map((key) => `{{${key}}}`).join(' ')}</span>}
               <span className="tabs-spacer" />
+              <button className="magic" disabled={suggesting || !result.response} onClick={() => void generateChecks()} title="Write checks for this response and the TMF / OSB calls behind it">
+                {suggesting ? 'Reading…' : '✨ Generate checks'}
+              </button>
               <span className="muted mono small" title="Trace id: search it in Datadog too">
                 trace {result.trace.traceId.slice(0, 12)}…
               </span>
             </div>
             {result.error && <div className="banner err">{result.error}</div>}
+            {notice && <div className="banner ok">{notice}</div>}
             <Tabs<ResponseTab>
               active={responseTab}
               onChange={setResponseTab}
               tabs={[
                 { id: 'body', label: 'Body' },
                 { id: 'headers', label: <>Headers <Count n={Object.keys(result.response?.headers ?? {}).length} /></> },
-                { id: 'tests', label: <>Checks <Count n={result.assertions.length} /></> },
+                { id: 'tests', label: <>Checks <Count n={allChecks.length} /></> },
                 { id: 'layers', label: <span className="layers-tab">JCS → TMF → OSB</span> },
                 { id: 'request', label: 'Sent request' },
               ]}
@@ -211,7 +249,7 @@ export function RequestPanel(props: {
               {responseTab === 'headers' && <HeadersTable headers={result.response?.headers ?? {}} />}
               {responseTab === 'tests' && <CheckResults result={result} />}
               {responseTab === 'layers' && (
-                <LayersView key={result.trace.traceId} result={result} traceId={result.trace.traceId} collectionId={props.collectionId} environmentId={props.environmentId} available={layersAvailable} recorded={record} />
+                <LayersView key={result.trace.traceId} result={result} traceId={result.trace.traceId} collectionId={props.collectionId} environmentId={props.environmentId} available={layersAvailable} recorded={record} onRows={setLayerRows} onBreak={props.onBreak} />
               )}
               {responseTab === 'request' && (
                 <div>
@@ -230,8 +268,10 @@ export function RequestPanel(props: {
   );
 }
 
-function CheckResults({ result }: { result: ExecutionResult }) {
-  if (result.assertions.length === 0) return <div className="empty">No checks on this request. Add some in the Checks tab: status, JSON fields, headers, response time.</div>;
+export function CheckResults({ result }: { result: ExecutionResult }) {
+  const layers = result.layerChecks ?? [];
+  if (result.assertions.length === 0 && layers.length === 0)
+    return <div className="empty">No checks on this request. Add some in the Checks and Layer checks tabs, or press ✨ Generate checks.</div>;
   return (
     <ul className="checks">
       {result.assertions.map((item, index) => (
@@ -239,7 +279,96 @@ function CheckResults({ result }: { result: ExecutionResult }) {
           <span>{item.passed ? '✓' : '✗'}</span> {item.message}
         </li>
       ))}
+      {layers.map((item, index) => (
+        <li key={`l${index}`} className={item.passed ? 'pass' : 'fail'}>
+          <span>{item.passed ? '✓' : '✗'}</span> <span className="layer-tag small-tag">{item.check.layer === '*' ? 'ALL' : item.check.layer}</span> {item.message}
+        </li>
+      ))}
     </ul>
+  );
+}
+
+const LAYER_PROPERTIES: Array<{ value: LayerCheck['property']; label: string }> = [
+  { value: 'called', label: 'is called' },
+  { value: 'notCalled', label: 'is not called' },
+  { value: 'count', label: 'call count' },
+  { value: 'status', label: 'status code' },
+  { value: 'duration', label: 'duration (ms)' },
+  { value: 'requestJson', label: 'request JSON field' },
+  { value: 'responseJson', label: 'response JSON field' },
+  { value: 'noErrors', label: 'has no errors' },
+];
+
+/** Checks on what the backend did: which TMF / OSB calls, how many, what they sent and got back. */
+function LayerChecksEditor({ rows, onChange }: { rows: LayerCheck[]; onChange: (rows: LayerCheck[]) => void }) {
+  const update = (index: number, patch: Partial<LayerCheck>) => onChange(rows.map((row, position) => (position === index ? { ...row, ...patch } : row)));
+  const needsOperator = (row: LayerCheck) => row.property === 'count' || row.property === 'status' || row.property === 'duration' || row.property === 'requestJson' || row.property === 'responseJson';
+  return (
+    <div>
+      <table className="grid editable">
+        <thead>
+          <tr>
+            <th />
+            <th>Layer</th>
+            <th>Endpoint contains</th>
+            <th>Check</th>
+            <th>JSON path</th>
+            <th>Operator</th>
+            <th>Expected</th>
+            <th />
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row, index) => (
+            <tr key={index}>
+              <td>
+                <input type="checkbox" checked={row.enabled !== false} onChange={(event) => update(index, { enabled: event.target.checked })} />
+              </td>
+              <td>
+                <input className="mono narrow" value={row.layer} placeholder="OSB" onChange={(event) => update(index, { layer: event.target.value })} />
+              </td>
+              <td>
+                <input className="mono" value={row.endpoint ?? ''} placeholder="any" onChange={(event) => update(index, { endpoint: event.target.value || undefined })} />
+              </td>
+              <td>
+                <select value={row.property} onChange={(event) => update(index, { property: event.target.value as LayerCheck['property'] })}>
+                  {LAYER_PROPERTIES.map((item) => (
+                    <option key={item.value} value={item.value}>
+                      {item.label}
+                    </option>
+                  ))}
+                </select>
+              </td>
+              <td>{(row.property === 'requestJson' || row.property === 'responseJson') && <input className="mono" value={row.path ?? ''} placeholder="$.amount" onChange={(event) => update(index, { path: event.target.value })} />}</td>
+              <td>
+                {needsOperator(row) && (
+                  <select value={row.operator ?? 'equals'} onChange={(event) => update(index, { operator: event.target.value as LayerCheck['operator'] })}>
+                    {['equals', 'notEquals', 'contains', 'exists', 'notExists', 'lessThan', 'greaterThan', 'matches'].map((operator) => (
+                      <option key={operator}>{operator}</option>
+                    ))}
+                  </select>
+                )}
+              </td>
+              <td>{needsOperator(row) && row.operator !== 'exists' && row.operator !== 'notExists' && <input className="mono" value={row.expected ?? ''} onChange={(event) => update(index, { expected: event.target.value })} />}</td>
+              <td>
+                <button className="icon" onClick={() => onChange(rows.filter((_, position) => position !== index))}>
+                  ×
+                </button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <div className="row">
+        <button onClick={() => onChange([...rows, { layer: 'OSB', property: 'count', operator: 'equals', expected: '1' }])}>+ OSB called once</button>
+        <button onClick={() => onChange([...rows, { layer: 'TMF', property: 'requestJson', path: '$.', operator: 'equals', expected: '' }])}>+ TMF got the right field</button>
+        <button onClick={() => onChange([...rows, { layer: '*', property: 'noErrors' }])}>+ No layer failed</button>
+        <button onClick={() => onChange([...rows, { layer: 'OSB', property: 'duration', operator: 'lessThan', expected: '500' }])}>+ OSB faster than</button>
+      </div>
+      <p className="hint">
+        One request, three layers: these run against the calls the ApiLens SDK and relay recorded for this request. Layer matches the label in the JCS → TMF → OSB tab (TMF matches TMF676, TMF678, …; * is every layer). They run in flows and in CI too.
+      </p>
+    </div>
   );
 }
 
@@ -466,7 +595,16 @@ function ExtractEditor({ rows, onChange }: { rows: Extraction[]; onChange: (rows
 }
 
 /** The calls the backend made for this request, from the ApiLens SDK and relay. */
-function LayersView(props: { result: ExecutionResult; traceId: string; collectionId: string | null; environmentId: string | null; available: boolean; recorded: boolean }) {
+function LayersView(props: {
+  result: ExecutionResult;
+  traceId: string;
+  collectionId: string | null;
+  environmentId: string | null;
+  available: boolean;
+  recorded: boolean;
+  onRows?: (rows: LayerRow[]) => void;
+  onBreak?: (label: string, call: LayerCall) => void;
+}) {
   const [rows, setRows] = useState<LayerRow[] | null>(null);
   const [configured, setConfigured] = useState(props.available);
   const [error, setError] = useState<string | null>(null);
@@ -485,6 +623,7 @@ function LayersView(props: { result: ExecutionResult; traceId: string; collectio
         if (cancelled) return;
         setConfigured(answer.configured);
         setRows(answer.nodes);
+        props.onRows?.(answer.nodes);
         setError(null);
         if (!answer.configured) {
           setPolling(false);
@@ -588,6 +727,15 @@ function LayersView(props: { result: ExecutionResult; traceId: string; collectio
             {open === key && (
               <div className="layer-detail">
                 {call.error && <div className="banner err">{call.error}</div>}
+                {props.onBreak && call.layer && (
+                  <div className="row break-row">
+                    <span className="muted small">What does the endpoint do when {row.label} misbehaves?</span>
+                    <span className="tabs-spacer" />
+                    <button className="danger-outline" onClick={() => props.onBreak?.(row.label, call)}>
+                      💥 Break this call
+                    </button>
+                  </div>
+                )}
                 <div className="split">
                   <div>
                     <h4>Request</h4>

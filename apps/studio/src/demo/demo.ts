@@ -46,6 +46,14 @@ const collection: Collection = {
             { kind: 'jsonPath', target: '$.payment.status', operator: 'equals', expected: 'succeeded' },
             { kind: 'responseTime', operator: 'lessThan', expected: '800' },
           ],
+          // One request, three layers: what JCS sent the TMF, and that the OSB was asked exactly once.
+          layerChecks: [
+            { layer: 'TMF676', property: 'requestJson', path: '$.amount', operator: 'equals', expected: '{{amount}}' },
+            { layer: 'TMF676', property: 'requestJson', path: '$.currency', operator: 'equals', expected: 'EGP' },
+            { layer: 'OSB', endpoint: '/payments/authorise', property: 'count', operator: 'equals', expected: '1' },
+            { layer: 'OSB', property: 'responseJson', path: '$.authorised', operator: 'equals', expected: 'true' },
+            { layer: '*', property: 'noErrors' },
+          ],
         },
       ],
     },

@@ -6,20 +6,28 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   buildLayerTree,
+  compareWithBaseline,
   ControlPlaneClient,
+  createBaseline,
   executeRequest,
+  FaultController,
+  findItem,
+  suggestAssertions,
+  suggestLayerChecks,
   flattenLayerTree,
   importCurl,
   importPostmanCollection,
   importPostmanEnvironment,
   layerBreakdown,
   newId,
-  runFlow,
   runLoadTest,
   stepsFor,
   toCurl,
   type Collection,
   type Environment,
+  type ExecutionResult,
+  type Fault,
+  type FaultKind,
   type LoadOptions,
   type LoadProgress,
   type LoadReport,
@@ -27,6 +35,7 @@ import {
   type StudioRequest,
   type VariableScope,
 } from '@apilens/studio-core';
+import { attachLayers, controlFor as resolveControl, runLayeredFlow, runResilienceReport } from './engine';
 import { Workspace } from './workspace';
 
 export const STUDIO_VERSION = '0.1.0';
@@ -41,6 +50,8 @@ export interface StudioOptions {
   sessionId?: string;
   uiDir?: string;
   log?: (message: string) => void;
+  /** How long to wait for relays to pick up new fault rules (they poll every 2 s). */
+  faultArmMs?: number;
 }
 
 export interface StudioHandle {
@@ -145,19 +156,39 @@ export async function startStudio(options: StudioOptions): Promise<StudioHandle>
     return { collection, environment, scope: workspace.scope(collection, environment) };
   };
 
-  /** The control plane client of an environment, or null when it has none configured. */
-  const controlFor = (environment: Environment | null, scope: VariableScope): ControlPlaneClient | null => {
-    if (!environment?.controlUrl) return null;
-    const url = environment.controlUrl.replace(/\{\{\s*([\w.-]+)\s*\}\}/g, (match, name: string) => scope[name] ?? match);
-    const tokenValue = scope[environment.controlTokenVariable || 'apilensControlToken'] ?? '';
-    if (!tokenValue) return null;
-    const key = `${url}|${tokenValue}`;
-    let client = clients.get(key);
-    if (!client) {
-      client = new ControlPlaneClient({ url, token: tokenValue });
-      clients.set(key, client);
+  const controlFor = (environment: Environment | null, scope: VariableScope) => resolveControl(environment, scope, clients);
+
+  /** Faults the user turned on, per environment; this session's rules in that app. */
+  const faults = new Map<string, Fault[]>();
+  const faultControllers = new Map<string, FaultController>();
+  const faultsFor = (environment: Environment | null, scope: VariableScope): FaultController | null => {
+    const control = controlFor(environment, scope);
+    if (!control || !environment) return null;
+    let controller = faultControllers.get(environment.id);
+    if (!controller) {
+      controller = new FaultController(control, sessionId, options.faultArmMs ?? 2_500);
+      faultControllers.set(environment.id, controller);
     }
-    return client;
+    return controller;
+  };
+
+  /** Long jobs (resilience reports) stream their events to the page. */
+  interface Job {
+    controller: AbortController;
+    frames: string[];
+    done: boolean;
+    listeners: Set<ServerResponse>;
+  }
+  const jobs = new Map<string, Job>();
+  const emit = (job: Job, event: string, data: unknown) => {
+    const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    job.frames.push(frame);
+    for (const listener of job.listeners) listener.write(frame);
+  };
+  const finish = (job: Job) => {
+    job.done = true;
+    for (const listener of job.listeners) listener.end();
+    job.listeners.clear();
   };
 
   const authorised = (message: IncomingMessage): boolean => {
@@ -242,6 +273,11 @@ export async function startStudio(options: StudioOptions): Promise<StudioHandle>
       });
       // Lets the relay recognise the backend's calls by trace too, when the app's SDK supports it. Best effort.
       if (record && control) void control.registerTraces([{ traceId: result.trace.traceId, sessionId }]).catch(() => 0);
+      const layerChecks = body.request.layerChecks?.filter((check) => check.enabled !== false) ?? [];
+      if (layerChecks.length) {
+        if (record && control) await attachLayers(result, control, layerChecks, 4_000, scope);
+        else result.layerChecks = layerChecks.map((check) => ({ check, passed: false, actual: 'not read', message: control ? 'Layer checks need “Trace layers” on.' : 'Layer checks need the environment’s control plane URL and token.' }));
+      }
       workspace.addHistory(result, body.request);
       return send(response, 200, { result, layersAvailable: control !== null });
     }
@@ -260,12 +296,111 @@ export async function startStudio(options: StudioOptions): Promise<StudioHandle>
 
     if (path === '/api/run' && method === 'POST') {
       const body = (await readBody(message)) as { collectionId: string; targetId?: string; environmentId?: string; bail?: boolean };
-      const { collection, scope } = context(body.collectionId, body.environmentId);
+      const { collection, environment, scope } = context(body.collectionId, body.environmentId);
       if (!collection) throw new HttpError(404, 'Collection not found.');
       const steps = stepsFor(collection, body.targetId);
       if (steps.length === 0) throw new HttpError(400, 'Nothing to run in this selection.');
-      const run = await runFlow(steps, { scope, sessionId, bail: body.bail });
+      const control = controlFor(environment, scope);
+      const run = await runLayeredFlow(steps, { scope, sessionId, bail: body.bail, control, alwaysLayers: control !== null });
       return send(response, 200, run);
+    }
+
+    if (path === '/api/suggest' && method === 'POST') {
+      const body = (await readBody(message)) as { result: ExecutionResult };
+      if (!body.result) throw new HttpError(400, 'Expected a result.');
+      return send(response, 200, { assertions: suggestAssertions(body.result), layerChecks: suggestLayerChecks(body.result.layers ?? []) });
+    }
+
+    if (path === '/api/faults' && (method === 'POST' || method === 'PUT')) {
+      const body = (await readBody(message)) as { environmentId?: string; faults?: Fault[] };
+      const { environment, scope } = context(null, body.environmentId);
+      if (method === 'POST') return send(response, 200, { faults: environment ? (faults.get(environment.id) ?? []) : [] });
+      const controller = faultsFor(environment, scope);
+      if (!controller || !environment) throw new HttpError(400, 'Faults need the environment’s control plane URL and token.');
+      const next = (body.faults ?? []).slice(0, 20);
+      await controller.apply(next);
+      faults.set(environment.id, next);
+      return send(response, 200, { faults: next });
+    }
+
+    if (path === '/api/baseline' && method === 'POST') {
+      const body = (await readBody(message)) as { collectionId: string; targetId?: string | null; environmentId?: string; action: 'get' | 'save' | 'compare' };
+      const { collection, environment, scope } = context(body.collectionId, body.environmentId);
+      if (!collection) throw new HttpError(404, 'Collection not found.');
+      const targetId = body.targetId ?? null;
+      const existing = workspace.baseline(collection.id, targetId);
+      if (body.action === 'get') return send(response, 200, { baseline: existing ? { name: existing.name, createdAt: existing.createdAt, environment: existing.environment, steps: existing.steps.length, calls: existing.steps.reduce((total, step) => total + step.calls.length, 0) } : null });
+      const steps = stepsFor(collection, targetId);
+      if (steps.length === 0) throw new HttpError(400, 'Nothing to run in this selection.');
+      const control = controlFor(environment, scope);
+      const runOnce = () => runLayeredFlow(steps, { scope, sessionId, control, alwaysLayers: control !== null });
+      if (body.action === 'save') {
+        const first = await runOnce();
+        // A second run teaches which values change on their own (ids, references, times).
+        const second = await runOnce();
+        const name = (targetId ? findItem(collection.items, targetId)?.name : null) ?? collection.name;
+        const baseline = createBaseline({ collectionId: collection.id, targetId, name, environment: environment?.name ?? null }, first.results, second.results);
+        workspace.saveBaseline(baseline);
+        return send(response, 200, { saved: true, passed: first.passed, steps: baseline.steps.length, calls: baseline.steps.reduce((total, step) => total + step.calls.length, 0), volatile: Object.values(baseline.volatile).reduce((total, list) => total + list.length, 0) });
+      }
+      if (!existing) throw new HttpError(404, 'No baseline yet for this flow. Save one first.');
+      const run = await runOnce();
+      return send(response, 200, { comparison: compareWithBaseline(existing, run.results), run });
+    }
+
+    if (path === '/api/resilience' && method === 'POST') {
+      const body = (await readBody(message)) as { collectionId: string; targetId?: string | null; environmentId?: string; slowMs?: number; kinds?: FaultKind[] };
+      const { collection, environment, scope } = context(body.collectionId, body.environmentId);
+      if (!collection) throw new HttpError(404, 'Collection not found.');
+      const steps = stepsFor(collection, body.targetId ?? null);
+      if (steps.length === 0) throw new HttpError(400, 'Nothing to run in this selection.');
+      const control = controlFor(environment, scope);
+      const controller = faultsFor(environment, scope);
+      if (!control || !controller || !environment) throw new HttpError(400, 'The resilience report needs the environment’s control plane URL and token.');
+      const id = newId();
+      const job: Job = { controller: new AbortController(), frames: [], done: false, listeners: new Set() };
+      jobs.set(id, job);
+      while (jobs.size > 20) jobs.delete(jobs.keys().next().value as string);
+      const userFaults = faults.get(environment.id) ?? [];
+      runResilienceReport({
+        steps,
+        scope,
+        sessionId,
+        control,
+        faults: controller,
+        slowMs: body.slowMs,
+        kinds: body.kinds,
+        signal: job.controller.signal,
+        onStatus: (text) => emit(job, 'status', { text }),
+        onCell: (cell, index, total) => emit(job, 'cell', { cell, index, total }),
+      })
+        .then((report) => {
+          emit(job, 'report', report);
+          log(`Resilience report: ${report.cells.length} faults, score ${Math.round(report.score * 100)}%`);
+        })
+        .catch((error: unknown) => emit(job, 'failed', { error: error instanceof Error ? error.message : String(error) }))
+        // Put back the faults the user had turned on by hand.
+        .finally(() => void (userFaults.length ? controller.apply(userFaults, true) : Promise.resolve()).catch(() => undefined).finally(() => finish(job)));
+      return send(response, 200, { jobId: id });
+    }
+
+    const jobMatch = /^\/api\/jobs\/([\w.-]+)\/(events|stop)$/.exec(path);
+    if (jobMatch) {
+      const job = jobs.get(jobMatch[1]!);
+      if (!job) throw new HttpError(404, 'Job not found.');
+      if (jobMatch[2] === 'stop' && method === 'POST') {
+        job.controller.abort();
+        return send(response, 200, { stopping: true });
+      }
+      response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
+      for (const frame of job.frames) response.write(frame);
+      if (job.done) {
+        response.end();
+        return;
+      }
+      job.listeners.add(response);
+      message.on('close', () => job.listeners.delete(response));
+      return;
     }
 
     if (path === '/api/load' && method === 'POST') {
@@ -446,6 +581,9 @@ export async function startStudio(options: StudioOptions): Promise<StudioHandle>
     token,
     async close() {
       for (const run of runs.values()) run.controller.abort();
+      for (const job of jobs.values()) job.controller.abort();
+      // Never leave a fault behind in a shared environment.
+      await Promise.all([...faultControllers.values()].map((controller) => controller.clear().catch(() => undefined)));
       await new Promise<void>((resolvePromise) => {
         server.closeAllConnections?.();
         server.close(() => resolvePromise());

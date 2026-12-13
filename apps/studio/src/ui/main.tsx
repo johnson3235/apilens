@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import type { Collection, CollectionItem, Environment, StudioRequest } from '@apilens/studio-core';
+import type { Collection, CollectionItem, Environment, Fault, LayerCall, StudioRequest } from '@apilens/studio-core';
 import { api, type WorkspaceData } from './api';
+import { FaultDialog, FaultsBar, ResiliencePanel } from './chaos';
 import { Modal } from './components';
 import { EnvironmentPanel } from './EnvironmentPanel';
 import { LoadPanel, type LoadTarget } from './LoadPanel';
@@ -15,6 +16,7 @@ type View =
   | { kind: 'request'; collectionId: string | null; requestId: string | null }
   | { kind: 'runner'; collectionId: string; targetId: string | null }
   | { kind: 'load'; target: LoadTarget; back: View }
+  | { kind: 'resilience'; collectionId: string; targetId: string | null; back: View }
   | { kind: 'environment'; id: string };
 
 function requestsUnder(items: CollectionItem[]): StudioRequest[] {
@@ -31,6 +33,9 @@ function App() {
   const [importing, setImporting] = useState(false);
   const [saveAs, setSaveAs] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [faults, setFaults] = useState<Fault[]>([]);
+  const [faultsBusy, setFaultsBusy] = useState(false);
+  const [breaking, setBreaking] = useState<{ label: string; call: LayerCall } | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -49,6 +54,28 @@ function App() {
     if (environmentId) localStorage.setItem('studio.environment', environmentId);
     else localStorage.removeItem('studio.environment');
   }, [environmentId]);
+
+  useEffect(() => {
+    setFaults([]);
+    if (!environmentId) return;
+    api.faults(environmentId).then((answer) => setFaults(answer.faults), () => setFaults([]));
+  }, [environmentId]);
+
+  const applyFaults = async (next: Fault[]) => {
+    if (!environmentId) {
+      setToast('Choose an environment with a control plane first');
+      return;
+    }
+    setFaultsBusy(true);
+    try {
+      setFaults((await api.setFaults(environmentId, next)).faults);
+      setToast(next.length ? 'Fault armed. Send the request again.' : 'Chaos off');
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : String(error));
+    } finally {
+      setFaultsBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!toast) return;
@@ -122,6 +149,7 @@ function App() {
       const target = loadTargetFor(collectionId, targetId);
       if (target && confirmLeave()) setView({ kind: 'load', target, back: view });
     },
+    resilience: (collectionId: string, targetId: string | null) => confirmLeave() && setView({ kind: 'resilience', collectionId, targetId, back: view }),
     addRequest: async (collectionId: string, parentId: string | null) => {
       const collection = collectionById(collectionId);
       if (!collection || !confirmLeave()) return;
@@ -206,6 +234,7 @@ function App() {
           collectionId={view.collectionId}
           environmentId={environmentId}
           onSent={() => void refresh()}
+          onBreak={(label, call) => setBreaking({ label, call })}
           onLoadTest={() =>
             setView({
               kind: 'load',
@@ -230,11 +259,28 @@ function App() {
           steps={item ? (item.kind === 'folder' ? countRequests(item.items) : 1) : countRequests(collection.items)}
           onClose={() => setView({ kind: 'welcome' })}
           onLoadTest={() => actions.loadTest(view.collectionId, view.targetId)}
+          onResilience={() => actions.resilience(view.collectionId, view.targetId)}
         />
       );
     }
     if (view.kind === 'load') {
       return <LoadPanel key={JSON.stringify(view.target.steps)} target={view.target} environmentId={environmentId} environmentName={environment?.name ?? 'no environment'} onClose={() => setView(view.back)} />;
+    }
+    if (view.kind === 'resilience') {
+      const collection = collectionById(view.collectionId);
+      if (!collection) return null;
+      const item = view.targetId ? findItem(collection.items, view.targetId) : null;
+      return (
+        <ResiliencePanel
+          key={`${view.collectionId}${view.targetId}`}
+          title={item?.name ?? collection.name}
+          collectionId={view.collectionId}
+          targetId={view.targetId}
+          environmentId={environmentId}
+          environmentName={environment?.name ?? 'no environment'}
+          onClose={() => setView(view.back)}
+        />
+      );
     }
     if (view.kind === 'environment') {
       const selected = environments.find((item) => item.id === view.id);
@@ -288,6 +334,7 @@ function App() {
           ))}
         </select>
       </header>
+      <FaultsBar faults={faults} busy={faultsBusy} onRemove={(id) => void applyFaults(faults.filter((fault) => fault.id !== id))} onClear={() => void applyFaults([])} />
       <div className="body">
         <Sidebar collections={collections} history={data.history} environments={environments} activeId={activeId} actions={actions} />
         <main className="main">{renderMain()}</main>
@@ -321,6 +368,17 @@ function App() {
           </div>
         </Modal>
       )}
+      {breaking && (
+        <FaultDialog
+          label={breaking.label}
+          call={breaking.call}
+          onClose={() => setBreaking(null)}
+          onAdd={(fault) => {
+            setBreaking(null);
+            void applyFaults([...faults.filter((item) => !(item.urlPattern === fault.urlPattern && item.method === fault.method)), fault]);
+          }}
+        />
+      )}
       {toast && <div className="toast">{toast}</div>}
     </div>
   );
@@ -353,6 +411,15 @@ function Welcome(props: { onNew: () => void; onImport: () => void; hasEnvironmen
         </li>
         <li>
           <b>JCS → TMF → OSB:</b> every response shows the calls the backend made for it, with their bodies and timings, recorded by the ApiLens SDK and relay.
+        </li>
+        <li>
+          <b>🔬 Layer checks:</b> one request, three layers. Assert that OSB was called once, that TMF got the right amount, that no layer failed. ✨ Generate checks writes them from a real response.
+        </li>
+        <li>
+          <b>💥 Break this call:</b> make any TMF or OSB call slow, fail, time out or return a corrupt field, for your QA session only, and watch what the endpoint does.
+        </li>
+        <li>
+          <b>🛡 Resilience report:</b> one click breaks every layer behind a flow in turn and grades the endpoint. <b>⇄ Baselines</b> catch any change in any layer between two builds.
         </li>
         <li>
           <b>Flows:</b> folders run in order; extract a token or an id from one response and use it as {'{{variable}}'} in the next request.

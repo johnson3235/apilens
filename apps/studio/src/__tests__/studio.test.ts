@@ -3,7 +3,7 @@ import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { Collection, Environment, LayerBreakdown, LoadReport } from '@apilens/studio-core';
+import type { BaselineComparison, Collection, Environment, ExecutionResult, Fault, FlowRunResult, LayerBreakdown, LoadReport, ResilienceReport, StudioRequest } from '@apilens/studio-core';
 import { startDemoStack, type DemoStack } from '../demo/stack';
 import { startStudio, type StudioHandle } from '../server';
 import { Workspace } from '../workspace';
@@ -57,7 +57,8 @@ beforeAll(async () => {
   const environment: Environment = { id: 'demo', name: 'Demo', variables: [{ key: 'baseUrl', value: stack.jcs }], controlUrl: stack.control, controlTokenVariable: 'apilensControlToken' };
   workspace.saveEnvironment(environment);
   workspace.saveSecrets('demo', [{ key: 'apilensControlToken', value: stack.token }]);
-  studio = await startStudio({ workspace: root, port: 0, sessionId: 'qa-studio-test', log: () => undefined });
+  // The demo relay reads its rules every second: a fault is live after that.
+  studio = await startStudio({ workspace: root, port: 0, sessionId: 'qa-studio-test', log: () => undefined, faultArmMs: 1_300 });
 });
 
 afterAll(async () => {
@@ -150,4 +151,85 @@ describe('ApiLens Studio server', () => {
     const exported = await call<{ curl: string }>('/api/export/curl', { method: 'POST', body: { request: imported.body.request, environmentId: 'demo' } });
     expect(exported.body.curl).toContain(`curl -X POST '${stack.jcs}/api/v1/payments'`);
   });
+});
+
+describe('Testing leap: layers, chaos, baselines, resilience', () => {
+  const pay = (collection.items[0] as { items: StudioRequest[] }).items[1]!;
+  const send = (request: StudioRequest) => call<{ result: ExecutionResult }>('/api/send', { method: 'POST', body: { request, collectionId: 'payments', environmentId: 'demo' } });
+  const withBill = { ...pay, body: { mode: 'json' as const, raw: '{"amount": {{amount}}, "billId": "CB-2024-11"}' } };
+
+  it('checks the TMF and OSB calls of one request, with {{variables}}', async () => {
+    const request: StudioRequest = {
+      ...withBill,
+      layerChecks: [
+        { layer: 'TMF676', property: 'requestJson', path: '$.amount', operator: 'equals', expected: '{{amount}}' },
+        { layer: 'OSB', property: 'count', operator: 'equals', expected: '1' },
+        { layer: '*', property: 'noErrors' },
+        { layer: 'OSB', property: 'responseJson', path: '$.authorised', operator: 'equals', expected: 'false' },
+      ],
+    };
+    const { body } = await send(request);
+    const results = body.result.layerChecks ?? [];
+    expect(results.map((item) => item.passed)).toEqual([true, true, true, false]);
+    expect(results[0]!.message).toContain('450');
+    expect(body.result.layers?.map((row) => row.label)).toEqual(expect.arrayContaining(['TMF678', 'TMF676', 'OSB']));
+
+    const suggested = await call<{ assertions: unknown[]; layerChecks: Array<{ layer: string; property: string }> }>('/api/suggest', { method: 'POST', body: { result: body.result } });
+    expect(suggested.body.assertions.length).toBeGreaterThan(2);
+    expect(suggested.body.layerChecks).toEqual(expect.arrayContaining([expect.objectContaining({ layer: '*', property: 'noErrors' }), expect.objectContaining({ layer: 'OSB', property: 'count' })]));
+  });
+
+  it('breaks the OSB for this QA session only, and repairs it', async () => {
+    const fault: Fault = { id: 'f1', layer: 'OSB', method: 'POST', urlPattern: '*/payments/authorise*', kind: 'status', statusCode: 500, body: '{"code":"OSB-500"}' };
+    const applied = await call<{ faults: Fault[] }>('/api/faults', { method: 'PUT', body: { environmentId: 'demo', faults: [fault] } });
+    expect(applied.status).toBe(200);
+    const broken = await send(withBill);
+    expect(broken.body.result.response?.status).toBe(502);
+
+    // Another tester (another session) still gets the real OSB.
+    const other = await fetch(`${stack.jcs}/api/v1/payments`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-qa-session-id': 'someone-else' }, body: '{"amount": 10}' });
+    expect(other.status).toBe(201);
+
+    const slow: Fault = { id: 'f2', layer: 'OSB', method: 'POST', urlPattern: '*/payments/authorise*', kind: 'latency', delayMs: 700 };
+    await call('/api/faults', { method: 'PUT', body: { environmentId: 'demo', faults: [slow] } });
+    const delayed = await send({ ...withBill, layerChecks: [{ layer: 'OSB', property: 'duration', operator: 'greaterThan', expected: '650' }] });
+    expect(delayed.body.result.response?.status).toBe(201);
+    expect(delayed.body.result.layerChecks?.[0]?.passed).toBe(true);
+
+    await call('/api/faults', { method: 'PUT', body: { environmentId: 'demo', faults: [] } });
+    expect((await send(withBill)).body.result.response?.status).toBe(201);
+  }, 30_000);
+
+  it('saves a baseline that ignores noise and catches a real change', async () => {
+    const saved = await call<{ saved: boolean; volatile: number }>('/api/baseline', { method: 'POST', body: { collectionId: 'payments', targetId: 'pay-flow', environmentId: 'demo', action: 'save' } });
+    expect(saved.body.saved).toBe(true);
+    expect(saved.body.volatile).toBeGreaterThan(0);
+
+    const same = await call<{ comparison: BaselineComparison; run: FlowRunResult }>('/api/baseline', { method: 'POST', body: { collectionId: 'payments', targetId: 'pay-flow', environmentId: 'demo', action: 'compare' } });
+    expect(same.body.comparison.breaking).toBe(0);
+    expect(same.body.comparison.changes.filter((change) => change.severity !== 'info' && change.kind !== 'slower')).toEqual([]);
+
+    // The OSB starts answering without `authorised`: the baseline sees it two layers down.
+    await call('/api/faults', { method: 'PUT', body: { environmentId: 'demo', faults: [{ id: 'c', layer: 'OSB', method: 'POST', urlPattern: '*/payments/authorise*', kind: 'corrupt', path: '$.authorised', operation: 'delete' }] } });
+    const changed = await call<{ comparison: BaselineComparison }>('/api/baseline', { method: 'POST', body: { collectionId: 'payments', targetId: 'pay-flow', environmentId: 'demo', action: 'compare' } });
+    await call('/api/faults', { method: 'PUT', body: { environmentId: 'demo', faults: [] } });
+    expect(changed.body.comparison.breaking).toBeGreaterThan(0);
+    expect(changed.body.comparison.changes).toEqual(expect.arrayContaining([expect.objectContaining({ severity: 'breaking', path: expect.stringContaining('authorised'), where: expect.stringContaining('OSB') })]));
+  }, 30_000);
+
+  it('grades how the endpoint copes when each layer fails', async () => {
+    const started = await call<{ jobId: string }>('/api/resilience', { method: 'POST', body: { collectionId: 'payments', targetId: 'pay', environmentId: 'demo', kinds: ['status', 'network'] } });
+    expect(started.status).toBe(200);
+    const stream = await fetch(`${studio.url}/api/jobs/${started.body.jobId}/events?token=${studio.token}`);
+    const text = await stream.text();
+    const frame = text.split('\n\n').find((item) => item.startsWith('event: report'));
+    expect(frame, text.slice(0, 500)).toBeDefined();
+    const report = JSON.parse(frame!.slice(frame!.indexOf('data: ') + 6)) as ResilienceReport;
+    expect(report.targets.map((target) => target.layer).sort()).toEqual(['OSB', 'TMF676', 'TMF678']);
+    expect(report.cells).toHaveLength(3 * 3);
+    // Every fault really fired, and the demo JCS answers 502 instead of hanging: graceful or leaking, never hanging.
+    expect(report.cells.every((cell) => cell.outcome !== 'not-reached' && cell.outcome !== 'hang')).toBe(true);
+    // Afterwards nothing is left broken.
+    expect((await send(withBill)).body.result.response?.status).toBe(201);
+  }, 90_000);
 });

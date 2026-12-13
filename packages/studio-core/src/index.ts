@@ -7,3 +7,8 @@ export * from './load';
 export * from './layers';
 export * from './control-client';
 export * from './importers';
+export * from './layer-checks';
+export * from './suggest';
+export * from './faults';
+export * from './baseline';
+export * from './resilience';
